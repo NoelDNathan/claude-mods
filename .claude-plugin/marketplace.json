@@ -1,5 +1,17 @@
 {
   "name": "mods-propios",
-  "owner": { "name": "Noel" },
-  "plugins": [{ "name": "tareas", "source": "./" }]
+  "owner": {
+    "name": "Noel"
+  },
+  "description": "Mods propios de Claude Code: tareas y visor",
+  "plugins": [
+    {
+      "name": "tareas",
+      "source": "./tareas"
+    },
+    {
+      "name": "visor",
+      "source": "./visor"
+    }
+  ]
 }
