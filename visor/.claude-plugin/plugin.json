@@ -1,6 +1,6 @@
 {
   "name": "visor",
-  "version": "0.7.4",
+  "version": "0.7.6",
   "license": "MIT",
   "description": "Visor de lo que hace Claude: fases, tareas, comandos, validaciones, decisiones, tiempo y coste, de una o varias sesiones",
   "types": "./types/index.d.ts"

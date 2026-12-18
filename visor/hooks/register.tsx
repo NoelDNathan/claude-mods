@@ -366,6 +366,9 @@ const ETIQUETAS = [
 ].join('|')
 
 /** Lo que escribió el usuario, sin avisos del sistema ni etiquetas internas. */
+/** Avisos que la app escribe en nombre del usuario (tras un error): no son inputs suyos. */
+const AVISO_APP = /^\s*(Something went wrong while you were working|Please continue from where you left off)/im
+
 function legible(t: string): string {
   if (/^\s*\[SYSTEM NOTIFICATION/.test(t)) return ''
   const cmd = /<command-name>\s*([^<]+?)\s*<\/command-name>/.exec(t)?.[1]
@@ -375,7 +378,7 @@ function legible(t: string): string {
       .replace(new RegExp(`<\\/?(${ETIQUETAS})\\b[^>]*>`, 'g'), ' ')
       .replace(/\[Image[^\]]*\]/g, ' ')
       .replace(/^.*\(status, not an instruction\).*$/gm, ' ')
-      .replace(/^(Claude Code sent this note|The user hasn't heard from you|This is an automated)[^\n]*$/gm, ' '),
+      .replace(/^(Claude Code sent this note|The user hasn't heard from you|This is an automated|Something went wrong while you were working)[^\n]*$/gm, ' '),
   )
   return limpio || (cmd ? (cmd.startsWith('/') ? cmd : `/${cmd}`) : '')
 }
@@ -489,6 +492,24 @@ function fusionar(r: Registro, de: Tarea, a: Tarea): Tarea {
   return a
 }
 
+/**
+ * Hasta cuándo dura un input: hasta que acaba el trabajo que provocó (los turnos que van de él al siguiente),
+ * no hasta el siguiente mensaje. Sigue abierto (null) si es el último y su turno está en marcha.
+ */
+function finInput(r: Registro, m: Mensaje, siguiente: number | undefined): number | null {
+  const tope = siguiente ?? Infinity
+  let fin = 0
+  let abierto = false
+  for (const b of r.bloques) {
+    if (b.inicio >= tope || (b.fin !== undefined && b.fin <= m.t)) continue
+    if (b.fin === undefined) abierto = true
+    else fin = Math.max(fin, b.fin)
+  }
+  if (abierto) return siguiente ?? (r.ocupada ? null : Math.max(fin, m.t + 1_000))
+  // Sin trabajo (p. ej. un comando local): una marca corta.
+  return Math.min(fin || m.t + 30_000, tope)
+}
+
 /** Hora del último trabajo (comandos, pasos del plan, pasos del agente) entre dos momentos; sin trabajo, el inicio. */
 function ultimaActividad(r: Registro, desde: number, hasta: number, sin?: Bloque): number {
   let t = desde
@@ -589,6 +610,9 @@ function crearItems(r: Registro, m: Mensaje) {
     vistos.add(k)
     return true
   })
+  // «Sigue», «vuelve a probar»…: sin petición nueva, el turno continúa la tarea anterior.
+  const previa = pet.length === 0 && m.tipo === 'seguir' ? tareaAnterior(r, m.t) : undefined
+  if (previa && previa !== base) pet.push({ id: previa.id, titulo: previa.titulo })
   if (pet.length === 0) {
     // Solo una pregunta o un comentario: el turno queda en la línea de tiempo, sin tarea.
     r.tareas = r.tareas.filter(t => t !== base)
@@ -640,28 +664,54 @@ function crearItems(r: Registro, m: Mensaje) {
 async function clasificar($: any, id: string) {
   await seguro(async () => {
     const m0 = reg?.mensajes?.find(q => q.id === id)
-    if (!reg || !m0 || m0.tipo === 'comando') return
+    if (!reg || !m0) return
+    // Un comando solo («/visor») no pide nada: el turno queda sin tarea.
+    if (/^\s*\/[\w:-]+\s*$/.test(m0.texto)) {
+      m0.tipo = 'comando'
+      m0.peticiones = []
+      crearItems(reg, m0)
+      sucio = true
+      return
+    }
     const previas = recientes(reg, m0.tarea)
     // Lo último que respondió el asistente: sin ello, «Arréglalos» o «sí, hazlo» no se entienden.
     const ms = (await $.session.messages().catch(() => [])) as { role: string; text: string }[]
     const iu = ms.map(q => q.role).lastIndexOf('user')
     const antes = (iu >= 0 && legible(ms[iu]!.text) === m0.texto ? ms.slice(0, iu) : ms).filter(q => q.role === 'assistant' && q.text.trim())
     const contexto = antes.length ? corta(antes[antes.length - 1]!.text, 1500) : ''
-    const res = await $.model.complete({
+    const pedir = () => $.model.complete({
       model: 'haiku',
       maxTokens: 420,
       system: `Lees un mensaje que un usuario escribe a un asistente de programación. Responde solo con un objeto JSON con dos claves. "tipo": el propósito principal del mensaje, uno de: ${LISTA_TIPOS}. "peticiones": una entrada por cada cosa distinta que el mensaje pide construir o cambiar, de 0 a 6, en el orden en que aparecen. Cada petición que cambia una parte distinta (otra pantalla, otro comportamiento, otro dato) es una entrada aparte, aunque vengan en la misma frase o unidas por "y", "además" o "también". Cada entrada es un objeto {"pide": el trozo literal del mensaje, como mucho 12 palabras, "tarea": ...}. En "tarea" pon el número de una tarea reciente solo si esa petición es claramente la misma funcionalidad (la corrige, la amplía o la continúa); nunca enlaces una tarea reciente que el mensaje no menciona. Si es una funcionalidad nueva, pon un título de 3 a 7 palabras en español que empiece por un verbo en infinitivo y diga el resultado que se quiere (por ejemplo "Añadir sección «Ahora» al inspector", "Permitir cerrar cada pestaña"), sin comillas ni punto final. Ante la duda, título nuevo. Si el mensaje es corto y se refiere a lo que acaba de decir el asistente («arréglalos», «sí, hazlo»), la petición es lo que el asistente propuso: dale un título que lo diga. Si el mensaje solo pregunta o comenta algo y no pide construir ni cambiar nada, deja la lista vacía. ${SIN_CODIGOS}`,
       prompt: `${previas.length ? `Tareas recientes:\n${previas.map((t, i) => `${i + 1}. ${t.titulo}`).join('\n')}\n\n` : ''}${contexto ? `Lo último que respondió el asistente:\n${contexto}\n\n` : ''}Mensaje:\n${corta(m0.texto, 3000)}`,
     })
-    if (res.usage) haikuPendiente += precioHaiku(res.usage)
-    if (!res.isAnswered) return
+    // Un fallo pasajero (la API ocupada, un error de red) se reintenta una vez.
+    let res: any
+    for (let intento = 0; intento < 2 && !res?.isAnswered; intento++) {
+      try {
+        res = await pedir()
+        if (res?.usage) haikuPendiente += precioHaiku(res.usage)
+      } catch {}
+    }
+    if (!res?.isAnswered) return
     let tipo: TipoMensaje | undefined
     let peticiones: { id?: string; titulo: string }[] | undefined
     try {
       const j = JSON.parse(/\{[\s\S]*\}/.exec(String(res.text))?.[0] ?? '') as { tipo?: unknown; tareas?: unknown; titulo?: unknown; peticiones?: unknown }
       if (typeof j.tipo === 'string' && j.tipo in TIPOS) tipo = j.tipo as TipoMensaje
-      const crudas: unknown[] = Array.isArray(j.peticiones)
-        ? j.peticiones.map(x => (x && typeof x === 'object' ? (x as { tarea?: unknown }).tarea : x))
+      // Varias entradas con el mismo trozo literal son una sola petición: «Arréglalo» no pide cinco cosas.
+      const trozos = new Set<string>()
+      const unicas = Array.isArray(j.peticiones)
+        ? j.peticiones.filter(x => {
+            const pide = x && typeof x === 'object' && typeof (x as { pide?: unknown }).pide === 'string' ? una((x as { pide: string }).pide).toLowerCase() : ''
+            if (!pide) return true
+            if (trozos.has(pide)) return false
+            trozos.add(pide)
+            return true
+          })
+        : undefined
+      const crudas: unknown[] = unicas
+        ? unicas.map(x => (x && typeof x === 'object' ? (x as { tarea?: unknown }).tarea : x))
         : Array.isArray(j.tareas)
           ? j.tareas
           : typeof j.titulo === 'string'
@@ -844,10 +894,47 @@ async function asignar($: any, mid: string) {
   }
 }
 
-/** Un turno sin tarea (una pregunta, un comando) en el que Claude planifica trabajo: el turno pasa a ser una tarea. */
+/** La primera tarea del último mensaje anterior que tuvo tareas. */
+function tareaAnterior(r: Registro, antesDe: number): Tarea | undefined {
+  const ms = (r.mensajes ?? []).filter(q => q.t < antesDe && !q.durante)
+  for (let i = ms.length - 1; i >= 0; i--) {
+    const t = itemsDe(r, ms[i]!.id)[0]
+    if (t) return t
+  }
+  return undefined
+}
+
+/** El turno sigue con una tarea anterior: vuelve a estar en marcha, con la barra de este turno. */
+function continuarTarea(r: Registro, t: Tarea, b: Bloque, m?: Mensaje) {
+  t.estado = 'ejecutando'
+  t.fin = undefined
+  t.resultado = undefined
+  t.interrumpida = undefined
+  t.bloque = b.id
+  b.tarea = t.id
+  b.nombre = t.titulo
+  if (m) {
+    t.mensajes = [...new Set([...(t.mensajes ?? (t.mensaje ? [t.mensaje] : [])), m.id])]
+    m.tarea = t.id
+    m.items = [t.id]
+  }
+}
+
+/** Turno que pasó a ser tarea con un título provisional: Haiku le pondrá uno de verdad. */
+let porTitular = ''
+
+/**
+ * Un turno sin tarea (una pregunta, un comando) en el que Claude planifica trabajo.
+ * Si el mensaje solo seguía o decidía algo, el turno continúa la tarea anterior; si no, pasa a ser una tarea nueva.
+ */
 function tareaDeTurno(r: Registro, m: Mensaje): Tarea[] {
   const b = itemAbierto(r)
   if (!b || b.tarea !== undefined || b.inicio < m.t - 5_000) return []
+  const previa = m.tipo === 'seguir' || m.tipo === 'decision' ? tareaAnterior(r, m.t) : undefined
+  if (previa) {
+    continuarTarea(r, previa, b, m)
+    return [previa]
+  }
   const cmd = /(?:^|\s)\/([\w:-]+)/.exec(m.texto)
   const titulo = m.titulo ?? (cmd ? `Ejecutar /${cmd[1]}` : corta(m.texto, 70))
   const t: Tarea = { id: `turno:${nuevoId()}`, titulo, estado: 'ejecutando', fase: faseActual(r), inicio: b.inicio, bloque: b.id, pedido: m.texto, mensaje: m.id, mensajes: [m.id] }
@@ -856,7 +943,37 @@ function tareaDeTurno(r: Registro, m: Mensaje): Tarea[] {
   b.nombre = titulo
   m.tarea = t.id
   m.items = [t.id]
+  if (!m.titulo) porTitular = t.id
   return [t]
+}
+
+/** Título de 3 a 7 palabras para un turno que se convirtió en tarea, a partir del mensaje y de los pasos del plan. */
+async function titularTurno($: any, id: string) {
+  await seguro(async () => {
+    const t0 = reg?.tareas.find(q => q.id === id)
+    if (!reg || !t0) return
+    const provisional = t0.titulo
+    const pasos = reg.tareas.filter(q => q.padre === id).map(q => `- ${q.titulo}`).join('\n')
+    const res = await $.model.complete({
+      model: 'haiku',
+      maxTokens: 80,
+      system: `Pones título a una tarea de un asistente de programación. Responde solo con un objeto JSON {"titulo": ...}: de 3 a 7 palabras en español, empezando por un verbo en infinitivo, que diga el resultado que se busca (por ejemplo "Revisar cómo se ve el visor"), sin comillas ni punto final. ${SIN_CODIGOS}`,
+      prompt: `Mensaje del usuario:\n${corta(t0.pedido ?? t0.titulo, 1500)}\n\nPasos que planificó el asistente:\n${pasos || '(ninguno)'}`,
+    })
+    if (res.usage) haikuPendiente += precioHaiku(res.usage)
+    if (!res.isAnswered) return
+    const j = JSON.parse(/\{[\s\S]*\}/.exec(String(res.text))?.[0] ?? '{}') as { titulo?: unknown }
+    const titulo = typeof j.titulo === 'string' ? corta(una(j.titulo).replace(/^["'«]|["'»]$/g, '').replace(/\.$/, ''), 70) : ''
+    const t = reg?.tareas.find(q => q.id === id)
+    // Solo si nadie lo ha cambiado entretanto.
+    if (!t || !titulo || sinCodigos([titulo]) || t.titulo !== provisional) return
+    t.titulo = titulo
+    const b = t.bloque ? reg!.bloques.find(q => q.id === t.bloque) : undefined
+    if (b) b.nombre = titulo
+    const m = t.mensaje ? reg!.mensajes?.find(q => q.id === t.mensaje) : undefined
+    if (m && !m.titulo) m.titulo = titulo
+    sucio = true
+  })
 }
 
 /** Una tarea nueva que declara Claude cuelga de la petición en curso. */
@@ -975,6 +1092,7 @@ export const register: Register = on => {
     await seguro(async () => {
       if (!reg) return
       recortarTurnos(reg)
+      if (reg.mensajes?.some(m => AVISO_APP.test(m.texto))) reg.mensajes = reg.mensajes.filter(m => !AVISO_APP.test(m.texto))
       for (const b of reg.bloques) {
         if (b.pista === 'items' && /^Turno/.test(b.nombre)) b.nombre = corta(legible(b.nombre.replace(/^Turno:?\s*/, '')) || 'Seguir tras un aviso', 70)
         if (b.pista !== 'items' && !b.cmd && !b.nombre.startsWith('Subagente') && /[\/=$"]/.test(b.nombre)) {
@@ -1147,6 +1265,9 @@ export const register: Register = on => {
         // El último mensaje ya se sumó al turno anterior (se escribió mientras Claude trabajaba): este turno no lo pidió.
         const yaDicho = reg.mensajes?.[reg.mensajes.length - 1]
         if (!m && yaDicho?.durante && yaDicho.texto === corta(pedido, 4000)) pedido = ''
+        // Un turno que abre un aviso (una tarea de fondo que acaba): el último texto del usuario ya tiene su input.
+        const repetido = !m && !!pedido && (reg.mensajes ?? []).slice(-5).some(q => q.texto === corta(pedido, 4000) && (q.tarea || q.items))
+        if (repetido) pedido = ''
         if (!m && pedido) {
           // prompt.submit no lo vio (p. ej. tras recargar el mod): se registra aquí.
           const ult = reg.mensajes?.[reg.mensajes.length - 1]
@@ -1157,6 +1278,13 @@ export const register: Register = on => {
           }
         }
         msgPendiente = ''
+        // «Something went wrong… continue»: la app reanuda el turno anterior; sigue su tarea, sin input nuevo.
+        const previa = !m && !pedido && u && (repetido || AVISO_APP.test(u.text)) ? tareaAnterior(reg, ahora + 1) : undefined
+        if (previa) {
+          continuarTarea(reg, previa, abrirBloque(reg, 'items', previa.titulo, ahora, previa.id))
+          sucio = true
+          return
+        }
         const provisional = m?.titulo ?? (pedido ? corta(pedido, 70) : 'Seguir tras un aviso')
         const tid = `turno:${nuevoId()}`
         const b = abrirBloque(reg, 'items', provisional, ahora, tid)
@@ -1261,6 +1389,8 @@ export const register: Register = on => {
       reg.tareas.push(t)
       const mid = colgar(reg, t)
       if (mid) void asignar($, mid)
+      if (porTitular) void titularTurno($, porTitular)
+      porTitular = ''
     }
     if (exp) t.exp = exp
     if (typeof x.fase === 'string' && x.fase.trim()) t.fase = una(x.fase)
@@ -1344,6 +1474,8 @@ export const register: Register = on => {
         plan(reg, x, ahora)
         if (porAsignar) void asignar($, porAsignar)
         porAsignar = ''
+        if (porTitular) void titularTurno($, porTitular)
+        porTitular = ''
       }
       // Al cerrar, la app marca hecha toda la lista: los pasos pendientes también, para que no desaparezcan.
       if (tool === 'mcp__ccd_turn__wrap_up') {
@@ -1643,7 +1775,7 @@ async function dibujar($: any, e: any): Promise<RenderElement> {
   for (const r of vistas) {
     const ms = r.mensajes ?? []
     ms.forEach((m, i) => {
-      const fin = ms[i + 1]?.t ?? null
+      const fin = finInput(r, m, ms[i + 1]?.t)
       if ((fin ?? ahora) < desde || m.t > hasta) return
       clips.push({
         id: m.id,
