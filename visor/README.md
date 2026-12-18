@@ -2,20 +2,6 @@
 
 Panel `/visor` que muestra en qué está trabajando Claude: fases como capítulos, una línea temporal con pistas de Ítems, Terminal y Validación, tareas agrupadas por estado (con «Para ti» arriba), decisiones pendientes, asumidas y aprobadas, y una ventana con pestañas con tokens, coste aproximado a precio de API, herramientas usadas y un análisis de eficiencia bajo demanda. Puede mostrar una sesión o varias a la vez.
 
-Claude declara fases y tareas con la herramienta `registrar_avance`; si no lo hace, el visor usa la lista de pasos de la app y los capítulos. Comandos, validaciones, tiempos y tokens se recogen solos. Cada sesión guarda su registro en la carpeta de datos del mod.
+Tres niveles: el input (cada mensaje tuyo, en la pista «Input», coloreado por tipo), la tarea (una funcionalidad que se está haciendo; un input puede abrir varias o seguir con una que ya existía, y Haiku lo decide) y los pasos del agente para completarla (Revisar, Programar, Probar, Investigar, Ejecutar, Coordinar, Documentar, Entregar), cada clase con su color. Los pasos salen solos de las herramientas que usa Claude; los pasos de su plan aparecen como subtareas con el color de su clase. Comandos, validaciones, tiempos y tokens se recogen solos. Cada sesión guarda su registro en la carpeta de datos del mod.
 
-Si Claude no declara tareas, cada mensaje tuyo se convierte en una tarea: Haiku le pone un título corto al empezar y, al terminar el turno, resume lo que se hizo, qué se comprobó y qué falta. Cuesta medio céntimo por turno, aproximadamente.
-
-## Instalación
-
-```
-/plugin install visor --marketplace NoelDNathan/claude-mods
-```
-
-Luego escribe `/visor` en cualquier sesión.
-
-## Actualizar
-
-```
-claude plugin update visor
-```
+En la línea de tiempo, un clic en una tarea resalta sus pasos y los inputs que la pidieron; en un input, sus tareas y los pasos que se hicieron con él; en un paso, su tarea y su input. El resto se apaga; un clic en vacío lo deshace. Doble clic abre el detalle en una pestaña. Lo mismo vale en el inspector: un clic en una tarea, subtarea o paso lo resalta allí y en la línea de tiempo; dos seguidos lo abren.

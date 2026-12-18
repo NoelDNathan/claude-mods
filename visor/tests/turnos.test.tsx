@@ -18,8 +18,8 @@ test('un turno sin tareas declaradas se vuelve una tarea con título y resumen',
         ],
   }) as any)
   on('model.complete', (_: unknown, e: any) => ({
-    value: (e.maxTokens ?? 0) <= 40
-      ? { isAnswered: true, text: 'Mejorar los títulos de tareas', usage: { input_tokens: 50, output_tokens: 8 } }
+    value: (e.maxTokens ?? 0) <= 450
+      ? { isAnswered: true, text: '{"titulo":"Mejorar los títulos de tareas","tipo":"mejora"}', usage: { input_tokens: 50, output_tokens: 8 } }
       : { isAnswered: true, text: '{"titular":"Los títulos ahora se entienden","ahora":"Cada turno tiene nombre","comprobado":"Las pruebas pasan","sin_comprobar":"","siguiente":""}', usage: { input_tokens: 900, output_tokens: 60 } },
   }) as any)
   await $.session.start({ cwd: '/proyecto', surface: 'desktop', isInteractive: true })
@@ -33,6 +33,7 @@ test('un turno sin tareas declaradas se vuelve una tarea con título y resumen',
   const fila = await ui.find({ type: 'Button', text: /Mejorar los títulos de tareas/ })
   expect(fila).toBeDefined()
   expect(await ui.find({ text: /Linked sessions/ })).toBeUndefined()
+  await ui.press({ key: fila!.key! })
   await ui.press({ key: fila!.key! })
   expect(await ui.find({ text: /Los títulos ahora se entienden/ })).toBeDefined()
   expect(await ui.find({ text: /Resumen automático/ })).toBeDefined()

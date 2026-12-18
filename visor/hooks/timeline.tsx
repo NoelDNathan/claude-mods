@@ -2,11 +2,14 @@
 // reloj para la animación de lo que está en marcha y con el puntero para el
 // tooltip y los clics. Los clics se envían al módulo de hooks con `post`.
 import type { ClientModule, ClientSurface, JsonValue } from 'claude-code'
+import type { Resalte } from '../types'
 
 export type ClipP = {
   id: string
+  /** Identidad para resaltar: varios clips de la misma tarea comparten la suya. */
+  yo: string
   ses: string
-  p: 'items' | 'terminal' | 'validacion'
+  p: 'usuario' | 'items' | 'pasos' | 'terminal' | 'validacion'
   n: string
   a: number
   b: number | null
@@ -18,6 +21,16 @@ export type ClipP = {
   tok: number
   sn: string
   sc: string
+  /** Color propio (mensajes del usuario, según su tipo). */
+  col?: string
+  /** Tipo del mensaje o categoría del paso, para el tooltip. */
+  k?: string
+  /** Líneas de más en el tooltip (archivos o comandos de un paso). */
+  extra?: string[]
+  /** Claves del clip. */
+  rel?: string[]
+  /** Claves que enciende al seleccionarlo: se ven los clips que tienen alguna en `rel`; el resto se apaga. */
+  luz?: string[]
 }
 export type FaseP = { n: string; a: number; b: number | null; pr: number; act: boolean }
 export type TimelineProps = {
@@ -27,17 +40,19 @@ export type TimelineProps = {
   fases: FaseP[]
   clips: ClipP[]
   multi: boolean
+  /** Selección compartida con el inspector. */
+  res?: Resalte
 }
 
-type Mem = { tools: Record<string, number>; flash: Record<string, number>; down?: string }
-type Estado = { frame: number; hover?: string; px?: number; py?: number; mem: Mem }
+type Mem = { tools: Record<string, number>; flash: Record<string, number>; down?: string; ult?: { id: string; t: number }; prop?: string }
+type Estado = { frame: number; hover?: string; px?: number; py?: number; res?: Resalte; mem: Mem }
 
 const LABEL = 11
-const COLOR: Record<ClipP['p'], string> = { items: '#7F77DD', terminal: '#1D9E75', validacion: '#C2508A' }
+const COLOR: Record<ClipP['p'], string> = { usuario: '#6C8EEF', items: '#7F77DD', pasos: '#5E6B7A', terminal: '#1D9E75', validacion: '#C2508A' }
 const ESTADO: Record<Exclude<ClipP['s'], 'ok'>, string> = { fallo: '#E24B4A', parado: '#D9901A', marcha: '#378ADD' }
 const FASES = ['#4E4A8C', '#2F6B5A', '#7A4A2E', '#3D5F86', '#6B3F66', '#5A6B2F']
-const NOMBRE_PISTA: Record<ClipP['p'], string> = { items: 'Ítems', terminal: 'Terminal', validacion: 'Validación' }
-const ALTO: Record<ClipP['p'], number> = { items: 2, terminal: 1, validacion: 1 }
+const NOMBRE_PISTA: Record<ClipP['p'], string> = { usuario: 'Input', items: 'Tareas', pasos: 'Pasos', terminal: 'Terminal', validacion: 'Validación' }
+const ALTO: Record<ClipP['p'], number> = { usuario: 1, items: 2, pasos: 1, terminal: 1, validacion: 1 }
 
 function dur(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -95,8 +110,9 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
   const puestos: Puesto[] = []
   const filasPista: { p: ClipP['p']; y: number; h: number }[] = []
   let y = 2
-  for (const p of ['items', 'terminal', 'validacion'] as const) {
+  for (const p of ['usuario', 'items', 'pasos', 'terminal', 'validacion'] as const) {
     const lista = props.clips.filter(c => c.p === p).sort((a, b) => a.a - b.a)
+    if (p === 'pasos' && lista.length === 0) continue
     const finLinea: number[] = []
     const linea: number[] = []
     for (const c of lista) {
@@ -143,7 +159,22 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
     if (ev.type === 'up') {
       const q = enPunto(ev.x, ev.y)
       if (q && q.c.id === s.mem.down) {
-        surface.post({ tipo: 'abrir', id: q.c.id, ses: q.c.ses } as JsonValue)
+        const t = Date.now()
+        const suyo: Resalte = { ses: q.c.ses, yo: q.c.yo, luz: q.c.luz ?? [] }
+        if (s.mem.ult && s.mem.ult.id === q.c.id && t - s.mem.ult.t < 450) {
+          s.mem.ult = undefined
+          surface.setState({ ...s, res: suyo })
+          surface.post({ tipo: 'resaltar', res: suyo } as unknown as JsonValue)
+          surface.post({ tipo: 'abrir', id: q.c.id, ses: q.c.ses } as JsonValue)
+        } else {
+          s.mem.ult = { id: q.c.id, t }
+          const mismo = s.res && s.res.yo === suyo.yo && s.res.ses === suyo.ses
+          surface.setState({ ...s, res: mismo ? undefined : suyo })
+          surface.post({ tipo: 'resaltar', res: mismo ? null : suyo } as unknown as JsonValue)
+        }
+      } else if (!q && ev.y > 1 && s.mem.down === undefined && s.res !== undefined) {
+        surface.setState({ ...s, res: undefined })
+        surface.post({ tipo: 'resaltar', res: null } as JsonValue)
       } else if (ev.y === 0 && s.mem.down?.startsWith('fase:')) {
         const t = desde + ((ev.x - LABEL) / W) * span
         const f = props.fases.find(f => t >= f.a && t <= (f.b ?? hasta))
@@ -197,16 +228,42 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
       </Text>
     </Box>
   ))
+  const sinMensajes =
+    !props.clips.some(c => c.p === 'usuario') && filasPista[0] ? (
+      <Box position="absolute" top={filasPista[0].y} left={LABEL} height={1}>
+        <Text dimColor>Tus inputs aparecerán aquí, con un color por tipo.</Text>
+      </Box>
+    ) : null
   const separadores = filasPista.slice(1).map(f => (
     <Box position="absolute" top={f.y - 1} left={LABEL} width={W} height={1}>
       <Text dimColor>{'┄'.repeat(Math.max(0, W))}</Text>
     </Box>
   ))
 
+  // Selección: el clip elegido y lo que comparte tarea con él se ven; el resto se apaga.
+  // Lo que se elige en el inspector llega por props; un clic aquí se ve al momento y se envía.
+  const deProps = JSON.stringify(props.res ?? null)
+  if (st.mem.prop !== deProps) {
+    st.mem.prop = deProps
+    st.res = props.res
+  }
+  const res = st.res
+  const claves = new Set(res?.luz ?? [])
+  const encendido = (c: ClipP) => !res || (c.ses === res.ses && (c.yo === res.yo || (c.rel ?? []).some(k => claves.has(k))))
+  const apagar = (hex: string) => {
+    const m = /^#([0-9a-f]{6})$/i.exec(hex)
+    if (!m) return hex
+    const n = parseInt(m[1]!, 16)
+    const mezcla = (v: number) => Math.round(v * 0.28 + 0x1a * 0.72)
+    return `#${[(n >> 16) & 255, (n >> 8) & 255, n & 255].map(v => mezcla(v).toString(16).padStart(2, '0')).join('')}`
+  }
+
   const clips = puestos.map(q => {
     const c = q.c
+    const vivo = encendido(c)
     const enMarcha = c.b === null && c.s === 'marcha'
-    const fondo = c.s === 'ok' ? COLOR[c.p] : ESTADO[c.s]
+    const fondoVivo = c.col ?? (c.s === 'ok' ? COLOR[c.p] : ESTADO[c.s])
+    const fondo = vivo ? fondoVivo : apagar(fondoVivo)
     const flash = (st.mem.flash[c.id] ?? 0) > ahora
     const tiempo = dur((c.b ?? ahora) - c.a)
     const meta = `${c.tl} tools · ${dinero(c.c)}${c.d ? ` · ◆${c.d}` : ''}${c.g ? ` · ✱${c.g}` : ''}`
@@ -221,11 +278,17 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
           </Box>,
         )
     }
-    if (q.w >= 6) {
+    if (q.w >= 6 && c.p === 'pasos') {
+      partes.push(
+        <Box position="absolute" top={0} left={0} width={q.w} height={1}>
+          <Text color={vivo ? '#ffffff' : '#7C7C86'} wrap="truncate-end">{` ${c.n}`}</Text>
+        </Box>,
+      )
+    } else if (q.w >= 6) {
       const nombre = enMarcha ? `${c.n} · ${tiempo}` : c.n
       partes.push(
         <Box position="absolute" top={0} left={props.multi ? 1 : 0} width={q.w - (props.multi ? 1 : 0)} height={1}>
-          <Text color="#ffffff" bold wrap="truncate-end" backgroundColor={enMarcha ? fondo : undefined}>
+          <Text color={vivo ? '#ffffff' : '#7C7C86'} bold={vivo} underline={!!res && c.yo === res.yo && c.ses === res.ses} wrap="truncate-end" backgroundColor={enMarcha ? fondo : undefined}>
             {` ${nombre}`}
           </Text>
         </Box>,
@@ -233,7 +296,7 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
       if (q.h >= 2 && q.w >= 14)
         partes.push(
           <Box position="absolute" top={1} left={props.multi ? 1 : 0} width={q.w - (props.multi ? 1 : 0)} height={1}>
-            <Text color={flash ? '#FFE28A' : '#E8E6FF'} bold={flash} wrap="truncate-end" backgroundColor={enMarcha ? fondo : undefined}>
+            <Text color={!vivo ? '#6E6E78' : flash ? '#FFE28A' : '#E8E6FF'} bold={flash} wrap="truncate-end" backgroundColor={enMarcha ? fondo : undefined}>
               {` ${meta}`}
             </Text>
           </Box>,
@@ -266,14 +329,24 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
   if (sobre) {
     const c = sobre.c
     const est = { ok: 'Hecho', fallo: 'Falló', parado: 'Parado', marcha: 'En marcha' }[c.s]
-    const lineas = [
+    const ancho = Math.max(20, cols - 8)
+    const trozos = (txt: string) => {
+      const out: string[] = []
+      for (let i = 0; i < txt.length && out.length < 4; i += ancho) out.push(txt.slice(i, i + ancho))
+      return out
+    }
+    const lineas = c.p === 'pasos'
+      ? [c.n, `${c.k ?? 'Paso'} · ${hora(c.a)}–${c.b ? hora(c.b) : 'ahora'} · ${dur((c.b ?? ahora) - c.a)} · ${c.tl} ${c.tl === 1 ? 'llamada' : 'llamadas'}${c.g ? ` · ${c.g} con error` : ''}`, ...(c.extra ?? []), ...(props.multi ? [`Sesión: ${c.sn}`] : []), 'Clic: resaltar lo relacionado · doble clic: abrir la tarea']
+      : c.p === 'usuario' ? [...trozos(c.n), `${c.k ?? 'Mensaje'} · ${hora(c.a)}`, ...(props.multi ? [`Sesión: ${c.sn}`] : []), 'Clic: resaltar sus tareas · doble clic: verlo entero'] : [
       c.n,
       `${est} · ${hora(c.a)}–${c.b ? hora(c.b) : 'ahora'} · ${dur((c.b ?? ahora) - c.a)}`,
       `${c.tl} herramientas · ${dinero(c.c)} · ${Math.round(c.tok / 1000)}k tokens`,
+      ...(c.extra ?? []),
       ...(c.d || c.g ? [`${c.d} decisiones · ${c.g} bugs`] : []),
       ...(props.multi ? [`Sesión: ${c.sn}`] : []),
-      'Clic para ver el detalle',
+      'Clic: resaltar lo relacionado · doble clic: abrir',
     ]
+    const ultimo = lineas.length - 1
     const tw = Math.min(cols - 2, Math.max(...lineas.map(l => l.length)) + 4)
     const px = st.px ?? sobre.x
     const py = st.py ?? sobre.y
@@ -282,7 +355,7 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
     tip = (
       <Box position="absolute" top={top} left={left} width={tw} flexDirection="column" borderStyle="round" borderColor="#8C86E8" backgroundColor="#1E1D2B" paddingX={1}>
         {lineas.map((l, i) => (
-          <Text bold={i === 0} dimColor={i === lineas.length - 1} wrap="truncate-end" color="#ffffff">
+          <Text bold={c.p !== 'usuario' && i === 0} dimColor={i === ultimo} wrap="truncate-end" color="#ffffff">
             {l}
           </Text>
         ))}
@@ -302,6 +375,7 @@ const Timeline: ClientModule<TimelineProps, Estado> = (props, surface: ClientSur
       {banda}
       {regla}
       {etiquetas}
+      {sinMensajes}
       {separadores}
       {clips}
       {vacio}
