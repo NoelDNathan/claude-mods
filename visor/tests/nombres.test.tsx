@@ -3,7 +3,7 @@ import { test, expect } from 'claude-code/testing'
 // Cómo se nombran y se enlazan los turnos que no traen una petición nueva (casos vistos en datos reales).
 const PANE = { plugin: 'visor', surface: 'desktop', component: 'Pane', requestId: 'visor', props: { title: 'Visor', isFocused: true, bodyColumns: 160, placement: 'full', scroll: { offset: 0, bodyRows: 60 }, view: {} } } as any
 
-function base(on: any, ultimo: { v: string } = { v: '' }) {
+function base(on: any, ultimo: { v: string } = { v: '' }, historia?: { role: string; text: string }[]) {
   on('command.register', () => ({ value: { command: 'visor' } }))
   on('tool.register', () => ({ value: { tool: 'x', dispose: async () => {} } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -11,7 +11,7 @@ function base(on: any, ultimo: { v: string } = { v: '' }) {
   on('prompt.submit', (_: unknown, e: any) => ({ text: e.text }) as any)
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '', reason: 'answer' }) as any)
-  on('session.messages', () => ({ value: ultimo.v ? [{ role: 'user', text: ultimo.v }] : [] }) as any)
+  on('session.messages', () => ({ value: historia ?? (ultimo.v ? [{ role: 'user', text: ultimo.v }] : []) }) as any)
   on('tool.call', () => ({ result: {} }))
 }
 const valor = (text: string) => ({ value: { isAnswered: true, text, usage: { input_tokens: 40, output_tokens: 10 } } }) as any
@@ -165,4 +165,20 @@ test('un turno que abre un aviso no repite el último input del usuario', async 
   const clips = ((tl as any)?.props?.props?.clips ?? []) as { p: string; n: string }[]
   expect(clips.filter(c => c.p === 'usuario').length).toBe(1)
   expect((await filas(ui)).filter(x => x.startsWith('Subir el commit a GitHub')).length).toBe(1)
+})
+
+test('una sesión compactada no toma como título el resumen automático', async ($, on) => {
+  const RES = 'This session is being continued from a previous conversation that ran out of context. Summary: …'
+  base(on, { v: '' }, [{ role: 'user', text: RES }, { role: 'user', text: 'arregla el menú de ajustes' }])
+  on('model.complete', (_: unknown, e: any) => (clasif(e) ? valor(ENCARGO) : valor('{"titular":"Hecho","peticiones":["hecha"]}')))
+  await $.session.start({ cwd: '/proyecto', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit({ text: 'sube el commit a github' } as any)
+  await $.turn.start({ text: 'x', turnId: 't1' } as any)
+  await esperar($)
+  const ui = await $.ui.mount(PANE)
+  const tl = await ui.find({ key: 'timeline' })
+  const clips = ((tl as any)?.props?.props?.clips ?? []) as { sn: string }[]
+  expect(clips.length).toBeGreaterThan(0)
+  expect(clips.every(c => !c.sn.startsWith('This session'))).toBe(true)
+  expect(clips[0]!.sn).toMatch(/^arregla el menú de ajustes/)
 })

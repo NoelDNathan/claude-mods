@@ -306,7 +306,13 @@ function todas(): Registro[] {
   return [...(reg ? [reg] : []), ...otros.values()]
 }
 
-const nombreSes = (r: Registro) => `${r.titulo || 'Sesión sin título'} · ${r.carpeta.split(/[\\/]/).filter(Boolean).pop() ?? ''}`
+/** Título de una sesión: el guardado, o si es un resumen o un aviso, su primer mensaje propio. */
+const tituloSes = (r: Registro) => {
+  if (r.titulo && !RESUMEN.test(r.titulo) && !/^\s*[<\[]/.test(r.titulo)) return r.titulo
+  const m = (r.mensajes ?? []).find(q => q.texto && !q.texto.startsWith('/') && !RESUMEN.test(q.texto))
+  return m ? corta(m.texto, 60) : ''
+}
+const nombreSes = (r: Registro) => `${tituloSes(r) || 'Sesión sin título'} · ${r.carpeta.split(/[\\/]/).filter(Boolean).pop() ?? ''}`
 
 // ---------- explicaciones ----------
 function sinCodigos(textos: (string | undefined)[]): string | undefined {
@@ -369,8 +375,11 @@ const ETIQUETAS = [
 /** Avisos que la app escribe en nombre del usuario (tras un error): no son inputs suyos. */
 const AVISO_APP = /^\s*(Something went wrong while you were working|Please continue from where you left off)/im
 
+/** El resumen automático con el que sigue una sesión compactada: no lo escribió el usuario. */
+const RESUMEN = /^\s*This session is being continued from a previous conversation/i
+
 function legible(t: string): string {
-  if (/^\s*\[SYSTEM NOTIFICATION/.test(t)) return ''
+  if (/^\s*\[SYSTEM NOTIFICATION/.test(t) || RESUMEN.test(t)) return ''
   const cmd = /<command-name>\s*([^<]+?)\s*<\/command-name>/.exec(t)?.[1]
   const limpio = una(
     t
@@ -1114,7 +1123,8 @@ export const register: Register = on => {
         }
       }
       // Títulos guardados con un aviso del sistema delante se rehacen.
-      if (/^\s*[<\[]/.test(reg.titulo)) reg.titulo = ''
+      // …y los que se tomaron del resumen de una sesión compactada.
+      reg.titulo = tituloSes(reg)
       if (reg.titulo) return
       const ms = (await $.session.messages()) as { role: string; text: string }[]
       const primero = ms.map(m => (m.role === 'user' ? legible(m.text) : '')).find(t => t && !t.startsWith('/'))
